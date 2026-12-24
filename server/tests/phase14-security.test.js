@@ -1,0 +1,44 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { boot } = require('./helpers');
+let c;
+test.before(async () => {
+  c = await boot({}); const M = require('../models'); const { signToken } = require('../middleware/auth');
+  await Promise.all(Object.values(require('../models/security')).map((m) => m.deleteMany({})));
+  await require('../migrations').runMigrations({ log() {} });
+  for (const [who, key] of [['gm', 'general_manager'], ['chef', 'chef']]) c.tokens[who] = signToken(await M.User.findOne({ role: (await M.Role.findOne({ key }))._id }));
+});
+test.after(() => c.close());
+test('security: access, incident flow, keys, patrol, handover', async () => {
+  const post = (url, body) => c.call('gm', 'POST', `/security/${url}`, body);
+  assert.equal((await c.call('chef', 'GET', '/security/overview')).status, 403);
+  const i = await post('incidents', { category: 'Theft', severity: 'Critical', location: 'Lobby', description: 'Bag missing' }); assert.equal(i.status, 201, i.message);
+  assert.equal((await post(`incidents/${i.data._id}/status`, { status: 'Closed', note: 'no' })).status, 409);
+  assert.equal((await post(`incidents/${i.data._id}/status`, { status: 'Acknowledged', note: 'Seen' })).status, 200);
+  const k = await post('keys', { code: 'K-101', area: 'Room 101' });
+  const issue = () => post(`keys/${k.data._id}/move`, { action: 'issue', issuedTo: 'Ramesh' });
+  assert.equal((await issue()).status, 200); assert.equal((await issue()).status, 409);
+  const p = await post('patrols', { name: 'Night', checkpoints: ['Gate', 'Roof'], everyMinutes: 60 });
+  assert.equal((await post(`patrols/${p.data._id}/check`, { checkpoint: 'Gate' })).status, 200);
+  const M = require('../models');
+  const owner = await M.User.findOne({ role: (await M.Role.findOne({ key: 'hotel_owner' }))._id });
+  const h = await post('handovers', { incoming: String(owner._id), notes: 'All quiet' });
+  assert.equal(h.status, 201, h.message); assert.ok(h.data.snapshot.keysOut.includes('K-101'));
+  assert.equal((await post(`handovers/${h.data._id}/acknowledge`)).status, 409, 'only the incoming person');
+  c.tokens.owner = require('../middleware/auth').signToken(owner);
+  assert.equal((await c.call('owner', 'POST', `/security/handovers/${h.data._id}/acknowledge`)).status, 200);
+});
+test('evidence: upload, list, download, and access control', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  const inc = (await c.call('gm', 'GET', '/security/overview')).data.incidents[0];
+  const base = `${c.base}/api/evidence`;
+  const h = (who, type) => ({ Authorization: `Bearer ${c.tokens[who]}`, ...(type && { 'Content-Type': type }) });
+  const up = await fetch(`${base}/incident/${inc._id}?name=door.png`, { method: 'POST', headers: h('gm', 'image/png'), body: png });
+  assert.equal(up.status, 201);
+  assert.equal((await fetch(`${base}/incident/${inc._id}`, { method: 'POST', headers: h('gm', 'image/png'), body: Buffer.from('not an image at all') })).status, 400);
+  assert.equal((await fetch(`${base}/incident/${inc._id}`, { headers: h('chef') })).status, 403);
+  const list = await (await fetch(`${base}/incident/${inc._id}`, { headers: h('gm') })).json();
+  const file = await fetch(`${base}/file/${list.data[0]._id}`, { headers: h('gm') });
+  assert.equal(file.status, 200); assert.equal(file.headers.get('content-type'), 'image/png');
+  assert.equal((await fetch(`${base}/file/${list.data[0]._id}`, { headers: h('chef') })).status, 404);
+});
